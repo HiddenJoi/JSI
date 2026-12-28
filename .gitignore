@@ -1,0 +1,15 @@
+*.exe
+*.dll
+*.pdb
+*.log
+*.tmp
+*.user
+*.json
+*.key
+*.pem
+.env*
+.vs/
+.idea/
+.vscode/
+bin/
+obj/
