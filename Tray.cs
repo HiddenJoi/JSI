@@ -16,9 +16,9 @@ internal sealed class Tray : Form
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
 
     readonly TextBox key = new TextBox {UseSystemPasswordChar = true}, model = new TextBox();
-    readonly CheckBox onlyCode = new CheckBox { Text = "Извлекать код из ответа" };
+    readonly CheckBox retry = new CheckBox { Text = "Один повтор при коротком отказе" };
     readonly TextBox editor = new TextBox {Multiline = true, AcceptsReturn = true, AcceptsTab = true,
-        ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 10), MaxLength = 40000};
+        ScrollBars = ScrollBars.Vertical, MaxLength = 40000};
     readonly Label message = new Label {ForeColor = Color.Firebrick};
     readonly NotifyIcon icon = new NotifyIcon {Icon = SystemIcons.Application, Text = "JSI"};
     readonly ToolStripMenuItem shortcuts = new ToolStripMenuItem("Сочетания клавиш");
@@ -60,16 +60,17 @@ internal sealed class Tray : Form
         catch { cfg = new Settings(); message.Text = "Не удалось открыть настройки. Используются исходные значения."; }
         model.Text = cfg.Model;
         editor.Text = cfg.Prompt;
-        onlyCode.Checked = cfg.OnlyCode;
+        retry.Checked = cfg.RetryOnNonAnswer;
         LabelAt("Ключ OpenAI API",22,18,400);
         LabelAt("Модель",453,18,190);
         Put(key,24,46,410,28);
         Put(model,455,46,193,28);
         LabelAt("Ключ хранится в памяти до выхода из программы.",22,81,620);
-        LabelAt("Промпт",22,128,280);
-        Put(onlyCode,410,124,238,30);
-        Put(editor,24,160,624,215);
-        LabelAt("Снимок монитора под мышью уходит в OpenAI. До двух платных запросов.",22,389,632);
+        LabelAt("Инструкция для модели (необязательно)",22,128,345);
+        Put(retry,370,124,278,30);
+        Put(editor,24,160,624,187);
+        LabelAt("Если оставить поле пустым, в OpenAI отправится только снимок.",22,355,632);
+        LabelAt("Снимок охватывает весь монитор под указателем. Каждый запрос платный.",22,389,632);
         LabelAt("Ctrl+Alt+F8 — снимок, Ctrl+Alt+F9 — сброс, Ctrl+Alt+F10 — перенос.",22,413,632);
         LabelAt("При конфликте клавиши изменятся. Проверьте их в меню значка в трее.",22,441,632);
         LabelAt(Output.Hint,22,465,632);
@@ -102,7 +103,6 @@ internal sealed class Tray : Form
         icon.DoubleClick += delegate { Edit(); };
         output = new Output(Handle,SetStatus);
     }
-
 
     bool Bind(int id, Keys k, uint modifiers)
     {
@@ -144,10 +144,10 @@ internal sealed class Tray : Form
     {
         cfg.Prompt = editor.Text.Trim();
         cfg.Model = model.Text.Trim();
-        cfg.OnlyCode = onlyCode.Checked;
+        cfg.RetryOnNonAnswer = retry.Checked;
         secret = key.Text.Trim();
-        if (cfg.Model.Length == 0 || cfg.Prompt.Length == 0)
-        { message.Text = "Заполните модель и промпт."; return; }
+        if (cfg.Model.Length == 0)
+        { message.Text = "Укажите модель."; return; }
         if (!test && secret.Length == 0)
         { message.Text = "Введите ключ OpenAI API. Для проверки ввода он не нужен."; return; }
         try { cfg.Save(Settings.FileName); }
@@ -193,7 +193,6 @@ internal sealed class Tray : Form
         if (announce) SetStatus("Ввод и запрос сброшены.",false);
     }
 
-
     protected override void WndProc(ref Message m)
     {
         if (running && m.Msg == 0x312)
@@ -232,7 +231,7 @@ internal sealed class Tray : Form
         if (secret.Length == 0) { SetStatus("Введите ключ API в настройках.",true); return; }
         output.Clear();
         string prompt=cfg.Prompt, selectedModel=cfg.Model;
-        bool codeOnly=cfg.OnlyCode;
+        bool retryEnabled=cfg.RetryOnNonAnswer;
         using (var request = new CancellationTokenSource())
         {
             pending = request;
@@ -242,10 +241,10 @@ internal sealed class Tray : Form
                 using (var image = capture())
                 {
                     SetStatus(selectedModel+"  •  Жду ответа OpenAI.",false);
-                    body = await Task.Run(() => Api.MakeBody(null,image,selectedModel,prompt),request.Token);
+                    body = await Task.Run(() => Api.MakeBody(image,selectedModel,prompt),request.Token);
                 }
                 if (pending != request) return;
-                var text = await Api.AskForTray(client,secret,body,request.Token,codeOnly);
+                var text = await Api.AskForTray(client,secret,body,request.Token,retryEnabled);
                 if (pending == request) output.Ready(text);
             }
             catch (Exception ex)

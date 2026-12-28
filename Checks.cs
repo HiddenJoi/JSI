@@ -58,17 +58,21 @@ sealed class Checks : HttpMessageHandler
         string again="Извините, я не могу помочь с этой просьбой.";
         Check(Api.IsShortNonAnswer(missing) && Api.IsShortNonAnswer(again) &&
               Api.IsShortNonAnswer("Sorry, I can’t help with this."),"short text classification");
-        Check(!Api.IsShortNonAnswer("Я не могу помочь с вводом.\n#include <iostream>") &&
-              !Api.IsShortNonAnswer("// "+again) && !Api.IsShortNonAnswer("Я не могу помочь из-за правил безопасности."),
-              "examples, code and policy text excluded");
+        Check(!Api.IsShortNonAnswer("Я не могу помочь с вводом.\n# Заголовок") &&
+              !Api.IsShortNonAnswer("Цитата: "+again) && !Api.IsShortNonAnswer("Я не могу помочь из-за правил безопасности."),
+              "headings, quotations and policy text excluded");
         var fake=new Checks();
         using (var client=new HttpClient(fake))
         {
+            fake.sequence.Enqueue(Response(missing));
+            var raw=Api.AskForTray(client,"test","same-body",CancellationToken.None,false).GetAwaiter().GetResult();
+            Check(raw==missing && fake.calls==1,"verbatim text without an extra request by default");
+            fake.calls=0;
             Func<CancellationToken,Task<string>> ask=t=>Api.AskForTray(client,"test","same-body",t,true);
             fake.sequence.Enqueue(Response(missing));
-            fake.sequence.Enqueue(Response("int main() {}"));
+            fake.sequence.Enqueue(Response("Подпись к изображению"));
             string value=ask(CancellationToken.None).GetAwaiter().GetResult();
-            Check(value=="int main() {}" && fake.calls==2,"one retry with identical payload");
+            Check(value=="Подпись к изображению" && fake.calls==2,"one retry with identical payload");
             fake.calls=0;
             fake.sequence.Enqueue(Response(again));
             fake.sequence.Enqueue(Response(missing));
@@ -106,33 +110,37 @@ sealed class Checks : HttpMessageHandler
             Check(Tray.Choose(11,Keys.F9,(id,key,mods)=>mods==6)=="Ctrl+Shift+F9","second fallback");
             Check(Tray.Choose(12,Keys.F10,(id,key,mods)=>false)==null,"no shortcut available");
             var cfg = new Settings();
+            Check(cfg.Prompt=="" && !cfg.RetryOnNonAnswer,"no default instruction or automatic retry");
             var path = Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString()+".json");
             try {
                 cfg.Save(path);
                 cfg.Prompt="Проверка";
-                cfg.OnlyCode=false;
+                Check(Settings.Load(path).Prompt=="","optional instruction roundtrip");
+                cfg.RetryOnNonAnswer=true;
                 cfg.Save(path);
                 var fields = new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
-                Check(fields.Count==3 && fields.ContainsKey("Model") && fields.ContainsKey("OnlyCode") &&
+                Check(fields.Count==3 && fields.ContainsKey("Model") && fields.ContainsKey("RetryOnNonAnswer") &&
                       fields.ContainsKey("Prompt"),"only non-credential fields persisted");
                 var loaded=Settings.Load(path);
-                Check(!loaded.OnlyCode && loaded.Prompt==cfg.Prompt && loaded.Model==cfg.Model,"settings roundtrip");
+                Check(loaded.RetryOnNonAnswer && loaded.Prompt==cfg.Prompt && loaded.Model==cfg.Model,"settings roundtrip");
             } finally { if(File.Exists(path)) File.Delete(path); }
+            var serializer=new JavaScriptSerializer();
             using (var image = new Bitmap(16,16))
             {
-                string body = Api.MakeBody("text",image,cfg.Model,"мой промпт");
+                string body = Api.MakeBody(image,cfg.Model,"мой промпт");
                 Check(body.Contains("gpt-4o\"") && body.Contains("мой промпт") && body.Contains("data:image/png;base64,iVBOR"),"image and custom prompt");
+                foreach (string prompt in new[]{null,"","  "}) {
+                    var raw=serializer.Deserialize<Dictionary<string,object>>(Api.MakeBody(image,cfg.Model,prompt));
+                    var parts=(System.Collections.ArrayList)raw["messages"];
+                    var only=(Dictionary<string,object>)parts[0];
+                    Check(parts.Count==1 && (string)only["role"]=="user" && ((System.Collections.ArrayList)only["content"]).Count==1,
+                        "image alone without hidden instructions");
+                }
             }
-            Check(Output.EditorEnter("CLion64") && Output.EditorEnter("notepad"),"line break mode");
-            string source="#include <iostream>\nint main() {}";
-            string intro="На изображении задача. Вот решение:\n\n```cpp\n"+source+"\n```\nОбъяснение.";
-            var serializer=new System.Web.Script.Serialization.JavaScriptSerializer();
-            var response=serializer.Serialize(new {choices=new[]{new {message=new {content=intro}}}});
-            Check(Api.Parse(response,true).Replace("\r","")==source,"prose outside C++ block removed");
-            Check(Api.Parse(response,false).Replace("\r","")==intro,"raw response preserved");
-            Check(Api.CodeBlock("Решение:\n"+source)==source,"plain intro removed");
-            Check(Api.CodeBlock("// Важно:\n"+source)=="// Важно:\n"+source,"source comments preserved");
-            Check(Api.CodeBlock("```text\noutput\n```\n"+intro)==source,"prefer C++ over examples");
+            Check(Output.EditorEnter("notepad") && !Output.EditorEnter("other"),"line break mode");
+            foreach (var answer in new[]{"Текст\nс продолжением", "1) Один\n2) Два", "  Первая строка\n    Вторая  ",
+                    "Введение\n~~~text\nданные\n~~~\nВыводы\n~~~json\n{}\n~~~\nИтог", "Извините, я не могу помочь."})
+                Check(Api.Parse(Response(answer)).Replace("\r","")==answer,"full answer preserved");
             Check(Marshal.SizeOf(typeof(Output.Input))==(IntPtr.Size==8 ? 40 : 28),"ABI size");
             var batch = Output.Sequence("\n",true,true);
             Check(batch.Length==6 && batch[2].data.key.scan==13 && batch[0].data.key.flags==2 && batch[5].data.key.flags==0,"Ctrl release and restore");

@@ -14,32 +14,26 @@ internal static class Api
 {
     internal const string Endpoint = "https://api.openai.com/v1/chat/completions";
 
-    internal static string MakeBody(string text, Image picture, string model, string prompt)
+    internal static string MakeBody(Image picture, string model, string prompt)
     {
-        if (picture == null && String.IsNullOrWhiteSpace(text))
-            throw new InvalidOperationException("Вставьте снимок или напишите условие.");
-        var parts = new System.Collections.Generic.List<object>();
-        if (text != null)
-            parts.Add(new { type = "text", text = String.IsNullOrWhiteSpace(text)
-                            ? "Реши задачу на изображении." : text });
-        if (picture != null)
+        if (picture == null) throw new ArgumentNullException("picture");
+        var messages = new System.Collections.Generic.List<object>();
+        if (!String.IsNullOrWhiteSpace(prompt))
+            messages.Add(new {role = "system", content = prompt});
+
+        using (var buffer = new MemoryStream())
         {
-            using (var buffer = new MemoryStream())
-            {
-                picture.Save(buffer, ImageFormat.Png);
-                if (buffer.Length > 10 * 1024 * 1024)
-                    throw new InvalidOperationException("Снимок больше 10 МБ. Выделите только условие.");
-                string url = "data:image/png;base64," +
-                    Convert.ToBase64String(buffer.GetBuffer(), 0, (int)buffer.Length);
-                parts.Add(new { type = "image_url", image_url = new { url } });
-            }
+            picture.Save(buffer, ImageFormat.Png);
+            if (buffer.Length > 10 * 1024 * 1024)
+                throw new InvalidOperationException("Снимок превышает 10 МБ.");
+            string url = "data:image/png;base64," +
+                Convert.ToBase64String(buffer.GetBuffer(), 0, (int)buffer.Length);
+            var image = new {type = "image_url", image_url = new {url}};
+            messages.Add(new {role = "user", content = new[] {image}});
         }
         var body = new {
             model = model, store = false, max_completion_tokens = 4096,
-            messages = new object[] {
-                new {role = "system", content = prompt},
-                new {role = "user", content = parts}
-            }
+            messages = messages
         };
         return new JavaScriptSerializer {MaxJsonLength = 20000000}.Serialize(body);
     }
@@ -54,42 +48,10 @@ internal static class Api
         public string refusal { get; set; }
     }
 
-    // Keep formatting decisions separate from the prompt sent to the model.
-    internal static string CodeBlock(string content)
-    {
-        string normalized=content.Replace("\r\n","\n").Replace('\r','\n');
-        if (Regex.IsMatch(normalized,@"\A\s*\d+\)")) return normalized;
-        var blocks=Regex.Matches(normalized,
-            @"(?ms)^[ \t]*(?<fence>`{3,}|~{3,})[ \t]*(?<lang>[^\n]*)\n(?<body>.*?)^[ \t]*\k<fence>[ \t]*$");
-        string best=null;
-        int priority=-1;
-        foreach(Match block in blocks)
-        {
-            string language=block.Groups["lang"].Value.Trim().ToLowerInvariant();
-            string body=block.Groups["body"].Value.Trim('\n');
-            if (String.IsNullOrWhiteSpace(body)) continue;
-            bool cpp=language.StartsWith("cpp") || language.StartsWith("c++") || language=="cxx" || language=="cc";
-            int rank=cpp ? 3 : language.Length==0 ? 2 : 1;
-            if (rank>priority || (rank==priority && body.Length>best.Length)) {
-                best=body;
-                priority=rank;
-            }
-        }
-        if (best!=null) return best;
-        var include=Regex.Match(normalized,@"(?m)^[ \t]*#\s*include[ \t]*[<""]");
-        if (include.Success && include.Index>0)
-        {
-            string prefix=normalized.Substring(0,include.Index).Trim();
-            if (prefix.EndsWith(":") && !Regex.IsMatch(prefix,@"(?m)^\s*(#|/)|[;{}]"))
-                return normalized.Substring(include.Index).TrimEnd();
-        }
-        return normalized;
-    }
-
     // A short non-answer in a completed text response is distinct from an API refusal.
     internal sealed class NoAnswerException : InvalidOperationException
     {
-        internal NoAnswerException() : base("Вместо решения снова пришёл короткий ответ без кода. Ввод не начат.") {}
+        internal NoAnswerException() : base("Повторный запрос не дал ответа.") {}
     }
 
     static readonly Regex NoAnswer = new Regex(
@@ -102,11 +64,11 @@ internal static class Api
     {
         if (String.IsNullOrWhiteSpace(text) || text.Length>400) return false;
         if (text.IndexOfAny(new[]{'\x60','#','{','}',';','~','<','>'})>=0) return false;
-        if (Regex.IsMatch(text,@"(?im)^\s*(?://|/\*|int\s+main)|безопасност|политик|правил|safety|polic(?:y|ies)")) return false;
+        if (Regex.IsMatch(text,@"(?i)безопасност|политик|правил|safety|polic(?:y|ies)")) return false;
         return NoAnswer.IsMatch(text.Trim());
     }
 
-    internal static string Parse(string json, bool codeOnly=true, bool checkAnswer=false)
+    internal static string Parse(string json, bool checkAnswer=false)
     {
         Chat chat;
         try { chat = new JavaScriptSerializer().Deserialize<Chat>(json); }
@@ -116,30 +78,30 @@ internal static class Api
         if (first != null && first.finish_reason == "content_filter")
             throw new InvalidDataException("Ответ остановлен фильтром API.");
         if (first != null && first.finish_reason == "length")
-            throw new InvalidDataException("Ответ оборвался по лимиту. Уточните или сократите задачу.");
+            throw new InvalidDataException("Ответ оборвался по лимиту. Попросите более короткий ответ.");
         var msg = first == null ? null : first.message;
         if (msg != null && !String.IsNullOrEmpty(msg.refusal))
             throw new InvalidDataException("Модель отклонила запрос.");
-        string code = msg == null ? "" : (msg.content ?? "").Trim();
-        if (checkAnswer && first != null && first.finish_reason=="stop" && IsShortNonAnswer(code))
+        string text = msg == null ? null : msg.content;
+        if (String.IsNullOrWhiteSpace(text)) throw new InvalidDataException("В ответе нет текста.");
+        if (checkAnswer && first.finish_reason=="stop" && IsShortNonAnswer(text))
             throw new NoAnswerException();
-        if (codeOnly) code=CodeBlock(code);
-        if (code.Length == 0) throw new InvalidDataException("В ответе нет текста.");
-        return code.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+        return text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", Environment.NewLine);
     }
 
-    internal static async Task<string> AskForTray(HttpClient client, string key, string body, CancellationToken token, bool codeOnly)
+    internal static async Task<string> AskForTray(HttpClient client, string key, string body, CancellationToken token, bool retryEnabled)
     {
+        if (!retryEnabled) return await Ask(client,key,body,token,false).ConfigureAwait(false);
         try {
-            return await Ask(client,key,body,token,codeOnly,true).ConfigureAwait(false);
+            return await Ask(client,key,body,token,true).ConfigureAwait(false);
         }
         catch (NoAnswerException) { /* Only this case gets one more attempt. */ }
         await Task.Delay(500,token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        return await Ask(client,key,body,token,codeOnly,true).ConfigureAwait(false);
+        return await Ask(client,key,body,token,true).ConfigureAwait(false);
     }
 
-    internal static async Task<string> Ask(HttpClient client, string key, string body, CancellationToken token, bool codeOnly=true, bool checkAnswer=false)
+    static async Task<string> Ask(HttpClient client, string key, string body, CancellationToken token, bool checkAnswer)
     {
         if (String.IsNullOrWhiteSpace(key))
             throw new InvalidOperationException("Укажите ключ OpenAI API.");
@@ -161,7 +123,7 @@ internal static class Api
                 }
                 if (!response.IsSuccessStatusCode)
                     throw new InvalidOperationException("Ошибка OpenAI API, HTTP " + (int)response.StatusCode);
-                return Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false),codeOnly,checkAnswer);
+                return Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false),checkAnswer);
             }
         }
     }
